@@ -146,10 +146,6 @@ stats_*.json
 # custom slurm utils
 sbatch_scripts
 
-
-
-
-
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -239,3 +235,15 @@ data
 
 # vim
 *.swp
+
+<<<<<<< HEAD
+<<<<<<< HEAD
+eval_observations
+
+training_observations
+=======
+eval_observations/*
+>>>>>>> 5c9f438 (added eval_observations folder to gitignore)
+=======
+eval_observations
+>>>>>>> e17abbc (eval_observations is a symlink)

@@ -38,6 +38,19 @@ _C.EVAL.EVAL_NONLEARNING = False
 _C.EVAL.NONLEARNING = CN()
 _C.EVAL.NONLEARNING.AGENT = "RandomAgent"
 
+# NOISE INJECTION CONFIG FOR EVAL
+_C.EVAL.USE_NOISE = False  # Enable/disable noise injection during eval
+_C.EVAL.NOISE = CN()
+_C.EVAL.NOISE.RGB_NOISE_TYPE = "gaussian"  # Options: gaussian, salt_pepper, speckle, motion_blur, patch
+_C.EVAL.NOISE.DEPTH_NOISE_TYPE = "gaussian"  # Options: gaussian, dropout, quantization
+_C.EVAL.NOISE.RGB_STD = 0.25  # Standard deviation for RGB Gaussian noise
+_C.EVAL.NOISE.DEPTH_STD = 0.25  # Standard deviation for depth Gaussian noise
+# Patch noise specific parameters (used when RGB_NOISE_TYPE = "patch")
+_C.EVAL.NOISE.PATCH_NUM = 10  # Number of patches per image
+_C.EVAL.NOISE.PATCH_SIZE_MIN = 20  # Minimum patch size in pixels
+_C.EVAL.NOISE.PATCH_SIZE_MAX = 60  # Maximum patch size in pixels
+_C.EVAL.NOISE.PATCH_TYPE = "random"  # Options: random, black, white, gray
+
 # ----------------------------------------------------------------------------
 # INFERENCE CONFIG
 # ----------------------------------------------------------------------------
@@ -239,7 +252,15 @@ _C.MODEL.INSTRUCTION_ENCODER.bidirectional = False
 _C.MODEL.RGB_ENCODER = CN()
 _C.MODEL.RGB_ENCODER.cnn_type = "TorchVisionResNet50"
 _C.MODEL.RGB_ENCODER.output_size = 256
-_C.MODEL.RGB_ENCODER.trainable = False
+
+# Vision encoder training strategy options:
+# "full" - all parameters trainable
+# "freeze" - all parameters frozen
+# "partial" - only last layer trainable
+# "lora" - LoRA adapters (if implemented)
+_C.MODEL.VISION_ENCODER_TRAINING = "partial"  # Options: "full", "freeze", "partial", "lora"
+
+_C.MODEL.RGB_ENCODER.trainable = True  # Deprecated, use VISION_ENCODER_TRAINING
 
 _C.MODEL.DEPTH_ENCODER = CN()
 _C.MODEL.DEPTH_ENCODER.cnn_type = "VlnResnetDepthEncoder"
@@ -250,7 +271,7 @@ _C.MODEL.DEPTH_ENCODER.backbone = "resnet50"
 _C.MODEL.DEPTH_ENCODER.ddppo_checkpoint = (
     "data/ddppo-models/gibson-2plus-resnet50.pth"
 )
-_C.MODEL.DEPTH_ENCODER.trainable = False
+_C.MODEL.DEPTH_ENCODER.trainable = True  # Deprecated, use VISION_ENCODER_TRAINING
 
 _C.MODEL.STATE_ENCODER = CN()
 _C.MODEL.STATE_ENCODER.hidden_size = 512

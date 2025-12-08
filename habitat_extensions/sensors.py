@@ -1,3 +1,5 @@
+import os
+import json
 from copy import deepcopy
 from typing import Any
 
@@ -37,10 +39,10 @@ class GlobalGPSSensor(Sensor):
 
     def _get_observation_space(self, *args: Any, **kwargs: Any):
         return spaces.Box(
-            low=np.finfo(np.float).min,
-            high=np.finfo(np.float).max,
+            low=np.finfo(np.float32).min,
+            high=np.finfo(np.float32).max,
             shape=(self._dimensionality,),
-            dtype=np.float,
+            dtype=np.float32,
         )
 
     def get_observation(self, *args: Any, **kwargs: Any):
@@ -69,7 +71,7 @@ class VLNOracleProgressSensor(Sensor):
         return SensorTypes.MEASUREMENT
 
     def _get_observation_space(self, *args: Any, **kwargs: Any) -> Space:
-        return spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float)
+        return spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32)
 
     def get_observation(self, *args: Any, episode, **kwargs: Any) -> float:
         distance_to_target = self._sim.geodesic_distance(
@@ -115,7 +117,7 @@ class AngleFeaturesSensor(Sensor):
             low=-1.0,
             high=1.0,
             shape=(self.cameras, 4),
-            dtype=np.float,
+            dtype=np.float32,
         )
 
     def get_observation(self, *args: Any, **kwargs: Any) -> ndarray:
@@ -144,7 +146,7 @@ class ShortestPathSensor(Sensor):
         return SensorTypes.TACTILE
 
     def _get_observation_space(self, *args: Any, **kwargs: Any):
-        return spaces.Box(low=0.0, high=100, shape=(1,), dtype=np.float)
+        return spaces.Box(low=0.0, high=100, shape=(1,), dtype=np.float32)
 
     def get_observation(self, *args: Any, episode, **kwargs: Any):
         best_action = self.follower.get_next_action(episode.goals[0].position)
@@ -164,6 +166,18 @@ class RxRInstructionSensor(Sensor):
 
     def __init__(self, *args: Any, config: Config, **kwargs: Any):
         self.features_path = config.features_path
+        self.noisy_features_path = getattr(
+            config, "noisy_features_path", None
+        )
+        # Load the noisy instruction mapping
+        self.noisy_instruction_mapping = None
+        if self.noisy_features_path is not None:
+            mapping_path = "/home/ubuntu/BMass-VLNCE/data/datasets/RxR_VLNCE_v0/noisy_instruction_mapping.json"
+            if os.path.exists(mapping_path):
+                with open(mapping_path, "r") as f:
+                    self.noisy_instruction_mapping = json.load(f)
+                print(f"Loaded {len(self.noisy_instruction_mapping)} noisy instruction mappings")
+
         super().__init__(config=config)
 
     def _get_uuid(self, *args: Any, **kwargs: Any) -> str:
@@ -173,16 +187,43 @@ class RxRInstructionSensor(Sensor):
         return SensorTypes.MEASUREMENT
 
     def _get_observation_space(self, *args: Any, **kwargs: Any):
-        return spaces.Box(
-            low=np.finfo(np.float).min,
-            high=np.finfo(np.float).max,
-            shape=(512, 768),
-            dtype=np.float,
-        )
+        # return spaces.Box(
+        #         low=np.finfo(np.float32).min,
+        #         high=np.finfo(np.float32).max,
+        #         shape=(512, 768),
+        #         dtype=np.float32,
+        #     )
+        # When using dict-style observations, we return a Dict space
+        if self.noisy_features_path is not None:
+            return spaces.Dict(
+                {
+                    "original": spaces.Box(
+                        low=np.finfo(np.float32).min,
+                        high=np.finfo(np.float32).max,
+                        shape=(512, 768),
+                        dtype=np.float32,
+                    ),
+                    "noisy": spaces.Box(
+                        low=np.finfo(np.float32).min,
+                        high=np.finfo(np.float32).max,
+                        shape=(512, 768),  # Adjust if needed
+                        dtype=np.float32,
+                    ),
+                }
+            )
+        else:
+            return spaces.Box(
+                low=np.finfo(np.float32).min,
+                high=np.finfo(np.float32).max,
+                shape=(512, 768),
+                dtype=np.float32,
+            )
 
     def get_observation(
         self, *args: Any, episode: VLNExtendedEpisode, **kwargs
     ):
+        # import pdb; pdb.set_trace()
+        # Load original features
         features = np.load(
             self.features_path.format(
                 split=episode.instruction.split,
@@ -193,4 +234,42 @@ class RxRInstructionSensor(Sensor):
         feats = np.zeros((512, 768), dtype=np.float32)
         s = features["features"].shape
         feats[: s[0], : s[1]] = features["features"]
-        return feats
+        # return feats
+
+        # If noisy features path is provided, load both
+        if self.noisy_features_path is not None:
+            inst_id_str = str(int(episode.instruction.instruction_id))
+
+            # Check if this instruction should use noisy features
+            if self.noisy_instruction_mapping and inst_id_str in self.noisy_instruction_mapping:
+                # Get the noise type for this instruction
+                noise_type = self.noisy_instruction_mapping[inst_id_str]
+                # print(f"NOISE TTPE: {noise_type}")
+                # print(f"NOISE {inst_id_str} HAI?: {inst_id_str in self.noisy_instruction_mapping}")
+                # Build the path to the noisy file
+                noisy_path = self.noisy_features_path.format(
+                    split=episode.instruction.split,
+                    id=int(episode.instruction.instruction_id),
+                    lang=episode.instruction.language.split("-")[0],
+                ).replace(f"rxr_{episode.instruction.split}/", f"{noise_type}/")
+
+                # Load noisy features
+                try:
+                    noisy_features = np.load(noisy_path)
+                    noisy_feats = np.zeros((512, 768), dtype=np.float32)
+                    s_noisy = noisy_features["features"].shape
+                    noisy_feats[: s_noisy[0], : s_noisy[1]] = noisy_features["features"]
+                    # print("HERE")
+                except FileNotFoundError:
+                    # noisy_feats = feats.copy()
+                    raise FileNotFoundError(f"Noisy features file not found at: {noisy_path} {noise_type}")
+            else:
+                # Use clean features for instructions not in mapping
+                noisy_feats = feats.copy()
+
+            return {
+                "original": feats,
+                "noisy": noisy_feats,
+            }
+        else:
+            return feats

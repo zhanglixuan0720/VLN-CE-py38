@@ -29,6 +29,18 @@ from vlnce_baselines.common.aux_losses import AuxLosses
 from vlnce_baselines.common.env_utils import construct_envs_auto_reset_false
 from vlnce_baselines.common.utils import extract_instruction_tokens
 
+# Import noise injectors for evaluation
+try:
+    from observation_image_hook import (
+        ObservationSaver,
+        ObservationNoiseInjector,
+        ObservationNoiseInjectorPatch
+    )
+    NOISE_INJECTOR_AVAILABLE = True
+except ImportError:
+    NOISE_INJECTOR_AVAILABLE = False
+    logger.warning("observation_image_hook not available - noise injection disabled")
+
 with warnings.catch_warnings():
     warnings.filterwarnings("ignore", category=FutureWarning)
     import tensorflow as tf  # noqa: F401
@@ -50,6 +62,89 @@ class BaseVLNCETrainer(BaseILTrainer):
         self.obs_transforms = []
         self.start_epoch = 0
         self.step_id = 0
+        self.eval_noise_injector = None  # Initialize noise injector for eval
+
+    def _initialize_eval_noise_injector(self, config):
+        """Initialize noise injectors for evaluation if enabled in config"""
+        if not config.EVAL.USE_NOISE or not NOISE_INJECTOR_AVAILABLE:
+            return None
+
+        logger.info("=" * 80)
+        logger.info("INITIALIZING NOISE INJECTION FOR EVALUATION")
+        logger.info("=" * 80)
+
+        # Get noise probability (default to 1.0 for eval - always apply noise)
+        noise_probability = getattr(config.EVAL, 'NOISE_PROBABILITY', 1.0)
+        
+        # Get RGB and Depth noise types
+        rgb_noise_type = getattr(config.EVAL, 'RGB_NOISE_TYPE', 'gaussian')
+        depth_noise_type = getattr(config.EVAL, 'DEPTH_NOISE_TYPE', 'gaussian')
+        
+        # Get RGB noise types for mixed mode
+        rgb_noise_types = None
+        if hasattr(config.EVAL, 'RGB_NOISE_TYPES'):
+            rgb_noise_types = list(config.EVAL.RGB_NOISE_TYPES)
+        
+        # Get noise parameters from config if available
+        rgb_noise_params = None
+        if hasattr(config.EVAL, 'RGB_NOISE_PARAMS'):
+            rgb_noise_params = dict(config.EVAL.RGB_NOISE_PARAMS)
+        
+        depth_noise_params = None
+        if hasattr(config.EVAL, 'DEPTH_NOISE_PARAMS'):
+            depth_noise_params = dict(config.EVAL.DEPTH_NOISE_PARAMS)
+
+        # Initialize the unified noise injector with support for both RGB and depth patches
+        noise_injector = ObservationNoiseInjector(
+            rgb_noise_type=rgb_noise_type,
+            depth_noise_type=depth_noise_type,
+            rgb_noise_params=rgb_noise_params,
+            depth_noise_params=depth_noise_params,
+            noise_probability=noise_probability,
+            rgb_noise_types=rgb_noise_types
+        )
+        
+        logger.info(f"  Noise Probability: {noise_probability:.2%}")
+        logger.info(f"  RGB Noise Type: {rgb_noise_type} (types: {rgb_noise_types})")
+        logger.info(f"  Depth Noise Type: {depth_noise_type}")
+        if rgb_noise_params:
+            logger.info(f"  RGB Noise Params: {rgb_noise_params}")
+        if depth_noise_params:
+            logger.info(f"  Depth Noise Params: {depth_noise_params}")
+        logger.info("=" * 80 + "\n")
+        
+        return noise_injector
+    
+    def _initialize_eval_observation_saver(self, config):
+        """Initialize observation saver for evaluation visualization"""
+        if not NOISE_INJECTOR_AVAILABLE:
+            return None
+
+        # Create saver for eval observations - use absolute path to avoid permission issues
+        save_dir ="eval_observations"
+        save_noisy = config.EVAL.USE_NOISE  # Only save noisy if noise is enabled
+        saver = ObservationSaver(
+            save_dir=save_dir,
+            save_frequency=50,  # Save every 50 steps
+            save_noisy=save_noisy,
+        )
+        logger.info(f"Observation saver initialized for evaluation")
+        logger.info(f"  Saving to: {save_dir}/")
+        logger.info(f"  Save noisy: {save_noisy}\n")
+        return saver
+
+    def _inject_noise_to_observations(self, observations):
+        """Inject noise into observations if noise injector is initialized"""
+        if self.eval_noise_injector is None:
+            return observations
+
+        # Use single unified injector that handles both RGB and depth (including patches)
+        return self.eval_noise_injector.inject_noise(observations)
+    
+    def _save_eval_observations(self, observations, noisy_observations, episode_ids, saver):
+        """Save both clean and noisy observations during evaluation"""
+        if saver is not None:
+            saver.save(observations, episode_ids, noisy_observations)
 
     def _initialize_policy(
         self,
@@ -65,10 +160,16 @@ class BaseVLNCETrainer(BaseILTrainer):
             action_space=action_space,
         )
         self.policy.to(self.device)
-
+        # import pdb; pdb.set_trace()
         self.optimizer = torch.optim.Adam(
             self.policy.parameters(), lr=self.config.IL.lr
         )
+        # print("\nParameters passed to optimizer:")
+        # for i, group in enumerate(self.optimizer.param_groups):
+        #     print(f"\nParam group {i}:")
+        #     for p in group['params']:
+        #         print(f" - {p.shape}, requires_grad={p.requires_grad}")
+
         if load_from_ckpt:
             ckpt_path = config.IL.ckpt_to_load
             ckpt_dict = self.load_checkpoint(ckpt_path, map_location="cpu")
@@ -164,8 +265,36 @@ class BaseVLNCETrainer(BaseILTrainer):
         )
         action_loss = ((weights * action_loss).sum(0) / weights.sum(0)).mean()
 
+        # Auxiliary reconstruction loss between clean and noisy embeddings
+        extra = getattr(distribution, 'extra_outputs', None)
+        recon_loss = None
+        print(f"DEBUG: extra_outputs present? {extra is not None}. Keys: {list(extra.keys()) if extra is not None else 'None'}")
+        if extra is not None:
+            # Compute per-sample reconstruction loss
+            # Embeddings are already flattened to [T*N, seq, emb]
+            mse_rgb = F.mse_loss(extra['rgb_clean_emb'], extra['rgb_noisy_emb'], reduction="none")
+            mse_depth = F.mse_loss(extra['depth_clean_emb'], extra['depth_noisy_emb'], reduction="none")
+            # Mean over embedding dimensions: [T*N, seq, emb] -> [T*N]
+            mse_rgb = mse_rgb.mean(dim=(1,2))
+            mse_depth = mse_depth.mean(dim=(1,2))
+            recon_loss = mse_rgb + mse_depth  # shape: [T*N] - keep flattened to match aux_mask
+
+            # Compute how many samples actually have noise for logging
+            rgb_diff = (extra['rgb_clean_emb'] - extra['rgb_noisy_emb']).abs().sum(dim=(1,2))
+            depth_diff = (extra['depth_clean_emb'] - extra['depth_noisy_emb']).abs().sum(dim=(1,2))
+            aug_mask = ((rgb_diff > 0) | (depth_diff > 0)).float()
+            print(f"Reconstruction Loss: {recon_loss.mean().item():.6f} (Augmented samples: {aug_mask.sum().item()}/{aug_mask.size(0)})")
+
+            # Register with weight - keep flattened [T*N] to match aux_mask shape
+            aux_weight = getattr(self.config.IL, 'aux_loss_weight', 1.0)
+            AuxLosses.register_loss('vision_embedding_loss', recon_loss, alpha=aux_weight)
+
         aux_mask = (weights > 0).view(-1)
+        # import pdb; pdb.set_trace()
         aux_loss = AuxLosses.reduce(aux_mask)
+
+        # Only action and aux losses contribute to main loss
+
 
         loss = action_loss + aux_loss
         loss = loss / loss_accumulation_scalar
@@ -277,10 +406,34 @@ class BaseVLNCETrainer(BaseILTrainer):
         )
         self.policy.eval()
 
+        # Initialize noise injector for evaluation if enabled
+        if config.EVAL.USE_NOISE:
+            self.eval_noise_injector = self._initialize_eval_noise_injector(config)
+            if self.eval_noise_injector is None:
+                logger.warning("Eval noise injector not initialized despite config setting.")
+        
+        # Initialize observation saver for visualization (DISABLED - not saving images)
+        # eval_obs_saver = self._initialize_eval_observation_saver(config)
+        eval_obs_saver = None  # Disabled to avoid saving images
+
         observations = envs.reset()
         observations = extract_instruction_tokens(
             observations, self.config.TASK_CONFIG.TASK.INSTRUCTION_SENSOR_UUID
         )
+
+        # Store clean observations for saving
+        clean_observations = [obs.copy() for obs in observations]
+
+        # Inject noise into initial observations
+        noisy_observations = self._inject_noise_to_observations(observations)
+        
+        # Save initial observations (clean and noisy) - DISABLED
+        # current_episodes = envs.current_episodes()
+        # episode_ids = [ep.episode_id for ep in current_episodes]
+        # self._save_eval_observations(clean_observations, noisy_observations, episode_ids, eval_obs_saver)
+        
+        # Use noisy observations for the model
+        observations = noisy_observations
         batch = batch_obs(observations, self.device)
         batch = apply_obs_transforms_batch(batch, self.obs_transforms)
 
@@ -382,6 +535,20 @@ class BaseVLNCETrainer(BaseILTrainer):
                 observations,
                 self.config.TASK_CONFIG.TASK.INSTRUCTION_SENSOR_UUID,
             )
+
+            # Store clean observations for saving
+            clean_observations = [obs.copy() for obs in observations]
+
+            # Inject noise into observations after environment step
+            noisy_observations = self._inject_noise_to_observations(observations)
+            
+            # Save observations (clean and noisy) for visualization - DISABLED
+            # current_episodes = envs.current_episodes()
+            # episode_ids = [ep.episode_id for ep in current_episodes]
+            # self._save_eval_observations(clean_observations, noisy_observations, episode_ids, eval_obs_saver)
+            
+            # Use noisy observations for the model
+            observations = noisy_observations
             batch = batch_obs(observations, self.device)
             batch = apply_obs_transforms_batch(batch, self.obs_transforms)
 
